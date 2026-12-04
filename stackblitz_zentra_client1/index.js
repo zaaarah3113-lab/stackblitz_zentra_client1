@@ -1322,6 +1322,51 @@ async function razorpayWebhookHandler(req, res) {
 app.post('/api/razorpay/webhook', razorpayWebhookHandler);
 app.post('/api/webhook', razorpayWebhookHandler);
 
+// Delivery window shown to customers on "My Orders" (days after ordering).
+const DELIVERY_MIN_DAYS = Number(process.env.DELIVERY_MIN_DAYS) || 5;
+const DELIVERY_MAX_DAYS = Number(process.env.DELIVERY_MAX_DAYS) || 7;
+
+// LIST the current customer's own orders (public — matched by the guest
+// session cookie, or by account when logged in). Online orders only appear
+// once Razorpay has confirmed payment; abandoned/failed checkouts are hidden.
+app.get('/api/my-orders', ensureGuestSession, optionalAuth, async (req, res) => {
+  try {
+    const owners = [{ guestId: req.guestId }];
+    if (req.user && req.user.id) owners.push({ user: req.user.id });
+
+    const orders = await Order.find({
+      $or: owners,
+      $nor: [{ paymentMethod: 'razorpay', paymentStatus: { $ne: 'paid' } }],
+    })
+      .sort({ createdAt: -1 })
+      .limit(50)
+      .select('orderNumber items subtotal shippingFee grandTotal paymentMethod paymentStatus orderStatus createdAt shipping.city shipping.pincode');
+
+    const day = 24 * 60 * 60 * 1000;
+    res.json(orders.map((o) => {
+      const placed = new Date(o.createdAt).getTime();
+      return {
+        id: o._id,
+        orderNumber: o.orderNumber,
+        items: o.items,
+        subtotal: o.subtotal,
+        shippingFee: o.shippingFee,
+        grandTotal: o.grandTotal,
+        paymentMethod: o.paymentMethod,
+        paymentStatus: o.paymentStatus,
+        orderStatus: o.orderStatus,
+        createdAt: o.createdAt,
+        city: o.shipping && o.shipping.city,
+        pincode: o.shipping && o.shipping.pincode,
+        deliveryFrom: new Date(placed + DELIVERY_MIN_DAYS * day),
+        deliveryBy: new Date(placed + DELIVERY_MAX_DAYS * day),
+      };
+    }));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // LIST all orders (admin only)
 app.get('/api/orders', authenticateToken, adminOnly, async (req, res) => {
   try {
