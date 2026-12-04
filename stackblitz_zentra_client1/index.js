@@ -58,8 +58,14 @@ const DEV_ORIGINS = [
   'http://127.0.0.1:8080',
   'http://localhost:8080',
 ];
+// FRONTEND_URL may list several origins separated by commas, e.g.
+// "https://zentratrends.com,https://www.zentratrends.com,https://zentra.onrender.com"
+// (no trailing slashes).
 const allowedOrigins = [
-  ...(process.env.FRONTEND_URL ? [process.env.FRONTEND_URL] : []),
+  ...(process.env.FRONTEND_URL || '')
+    .split(',')
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean),
   ...DEV_ORIGINS,
 ];
 
