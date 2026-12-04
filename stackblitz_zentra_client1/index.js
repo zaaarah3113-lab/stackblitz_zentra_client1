@@ -78,6 +78,7 @@ app.use(cors({
     }
   },
   credentials: true,
+  exposedHeaders: ['X-Guest-Id'],
 }));
 // Razorpay webhook signature verification requires the raw request body.
 app.use('/api/razorpay/webhook', express.raw({ type: 'application/json' }));
@@ -93,6 +94,7 @@ app.options('*', cors({
     }
   },
   credentials: true,
+  exposedHeaders: ['X-Guest-Id'],
 }));
 
 function getRazorpayAuthHeader() {
@@ -423,11 +425,22 @@ const optionalAuth = (req, res, next) => {
 // random ID and sets the cookie for next time.
 const isProd = process.env.NODE_ENV === 'production';
 const COOKIE_NAME = 'mt_guest_id';
+// The shop and this API live on different sites, and browsers such as Safari,
+// Brave and iOS block cross-site cookies. So the frontend also keeps the ID in
+// localStorage and sends it in the X-Guest-Id header; the header wins, the
+// cookie is the fallback, and the ID is echoed back in X-Guest-Id.
+const GUEST_ID_HEADER = 'x-guest-id';
+const GUEST_ID_PATTERN = /^[a-f0-9]{48}$/;
 const ensureGuestSession = (req, res, next) => {
-  let guestId = req.cookies[COOKIE_NAME];
+  const fromHeader = String(req.headers[GUEST_ID_HEADER] || '').trim().toLowerCase();
+  const fromCookie = req.cookies[COOKIE_NAME];
+  let guestId = GUEST_ID_PATTERN.test(fromHeader) ? fromHeader : fromCookie;
 
   if (!guestId) {
     guestId = crypto.randomBytes(24).toString('hex');
+  }
+
+  if (guestId !== fromCookie) {
     res.cookie(COOKIE_NAME, guestId, {
       httpOnly: true,
       secure: isProd,
@@ -436,6 +449,7 @@ const ensureGuestSession = (req, res, next) => {
     });
   }
 
+  res.set('X-Guest-Id', guestId);
   req.guestId = guestId;
   next();
 };
