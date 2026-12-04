@@ -1246,6 +1246,39 @@ app.get('/api/orders/:id/payment-status', async (req, res) => {
 // key ordering/whitespace can differ from what Razorpay originally signed,
 // which makes genuinely valid webhooks fail verification. `express.raw()`
 // above preserves the exact bytes for these two paths for that reason.
+// Marks a Razorpay order as paid exactly once (shared by the webhook and the
+// checkout-page verification below, which can race each other). The atomic
+// "not yet paid" claim inside the transaction guarantees stock is only
+// decremented and the cart only cleared by whichever one gets there first.
+async function markOrderPaid(razorpayOrderId, paymentId, signature) {
+  const session = await mongoose.startSession();
+  try {
+    await session.withTransaction(async () => {
+      const order = await Order.findOneAndUpdate(
+        { razorpayOrderId, paymentStatus: { $ne: 'paid' } },
+        {
+          $set: {
+            paymentStatus: 'paid',
+            orderStatus: 'order_placed',
+            razorpayPaymentId: paymentId,
+            razorpaySignature: signature,
+          },
+        },
+        { new: true, session }
+      );
+      if (!order) return; // unknown order, or already marked paid
+
+      await decrementStockForOrderItems(order.items, session);
+
+      if (order.guestId) {
+        await Cart.findOneAndUpdate({ guestId: order.guestId }, { items: [] }, { session });
+      }
+    });
+  } finally {
+    session.endSession();
+  }
+}
+
 async function razorpayWebhookHandler(req, res) {
   try {
     const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
@@ -1282,35 +1315,7 @@ async function razorpayWebhookHandler(req, res) {
         return res.status(200).json({ status: 'ok' });
       }
 
-      const order = await Order.findOne({ razorpayOrderId });
-      if (!order) {
-        return res.status(200).json({ status: 'ok' });
-      }
-
-      if (order.paymentStatus !== 'paid') {
-        const session = await mongoose.startSession();
-        try {
-          await session.withTransaction(async () => {
-            await decrementStockForOrderItems(order.items, session);
-
-            order.paymentStatus = 'paid';
-            order.orderStatus = 'order_placed';
-            order.razorpayPaymentId = payment.id;
-            order.razorpaySignature = signature;
-            await order.save({ session });
-
-            if (order.guestId) {
-              await Cart.findOneAndUpdate(
-                { guestId: order.guestId },
-                { items: [] },
-                { session }
-              );
-            }
-          });
-        } finally {
-          session.endSession();
-        }
-      }
+      await markOrderPaid(razorpayOrderId, payment.id, signature);
 
       return res.status(200).json({ status: 'ok' });
     }
@@ -1335,6 +1340,44 @@ async function razorpayWebhookHandler(req, res) {
 
 app.post('/api/razorpay/webhook', razorpayWebhookHandler);
 app.post('/api/webhook', razorpayWebhookHandler);
+
+// VERIFY a payment right after the Razorpay popup succeeds. Razorpay signs
+// "<order_id>|<payment_id>" with the key secret, so a valid signature proves
+// the payment is genuine — this confirms the order even if the dashboard
+// webhook is missing or slow (the webhook remains a backup).
+app.post('/api/orders/:id/verify-payment', async (req, res) => {
+  try {
+    const { razorpay_order_id: rzpOrderId, razorpay_payment_id: rzpPaymentId, razorpay_signature: signature } = req.body || {};
+    if (!rzpOrderId || !rzpPaymentId || !signature) {
+      return res.status(400).json({ error: 'Missing payment details.' });
+    }
+    if (!process.env.RAZORPAY_KEY_SECRET) {
+      return res.status(503).json({ error: 'Razorpay is not configured on the server.' });
+    }
+
+    const order = await Order.findById(req.params.id).select('razorpayOrderId');
+    if (!order || order.razorpayOrderId !== rzpOrderId) {
+      return res.status(404).json({ error: 'Order not found.' });
+    }
+
+    const expected = crypto
+      .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
+      .update(`${rzpOrderId}|${rzpPaymentId}`)
+      .digest('hex');
+    const valid = typeof signature === 'string' &&
+      signature.length === expected.length &&
+      crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected));
+    if (!valid) {
+      return res.status(400).json({ error: 'Payment verification failed.' });
+    }
+
+    await markOrderPaid(rzpOrderId, rzpPaymentId, signature);
+    res.json({ status: 'paid' });
+  } catch (err) {
+    console.error('Payment verification error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
 
 // Delivery window shown to customers on "My Orders" (days after ordering).
 const DELIVERY_MIN_DAYS = Number(process.env.DELIVERY_MIN_DAYS) || 5;
